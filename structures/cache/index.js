@@ -15,6 +15,7 @@ class RedisCache {
       client.on('error', (err) => log.error('Redis Client Error', err));
 
       this.client = client;
+      this.pendingAttachmentDownloads = new Map();
     }
 
     async cacheMessage(message){
@@ -37,7 +38,11 @@ class RedisCache {
         attachments: rawAttachments
       };
       const msgJson = JSON.stringify(msg);
-      await this.client.set(message.id, msgJson, {EX:config.cacheExpiration, NX: true});
+      try {
+        await this.client.set(message.id, msgJson, {EX:config.cacheExpiration, NX: true});
+      } catch (err) {
+        log.error({ message: `Failed to cache message ${message.id} in Redis`, error: err });
+      }
 
       const authorId = msg.author;
       const channelId = msg.channel;
@@ -115,6 +120,7 @@ class RedisCache {
 
     async getMessage(id){
       const msgJson = await this.client.get(id);
+      if (!msgJson) return null;
       const msg = JSON.parse(msgJson);
       return msg;
     }
@@ -125,6 +131,16 @@ class RedisCache {
     }
 
     async getAttachment(attachmentId) {
+      if (this.pendingAttachmentDownloads && this.pendingAttachmentDownloads.has(attachmentId)) {
+        try {
+          const pendingBuffer = await this.pendingAttachmentDownloads.get(attachmentId);
+          if (pendingBuffer) {
+            return pendingBuffer;
+          }
+        } catch (_err) {
+          // Fall through to Redis lookup
+        }
+      }
       const key = `attachment:${attachmentId}`;
       const buffer = await this.client.get(commandOptions({ returnBuffers: true }), key);
       return buffer;
@@ -139,40 +155,63 @@ class RedisCache {
     async downloadAndCacheAttachments(attachments) {
       const maxFileSize = config.maxAttachmentCacheSize || 25 * 1024 * 1024;
       const ttl = config.attachmentCacheExpiration || 86400;
+      if (!this.pendingAttachmentDownloads) {
+        this.pendingAttachmentDownloads = new Map();
+      }
 
       const downloadPromises = attachments.map(async (attachment) => {
-        try {
-          if (!attachment?.id || !attachment?.url) return;
+        if (!attachment?.id || !attachment?.url) return;
 
-          if (attachment.size && attachment.size > maxFileSize) {
-            log.warn(`Attachment ${attachment.id} (${attachment.name || 'unnamed'}) exceeds max cache size (${attachment.size} > ${maxFileSize}), skipping.`);
-            return;
-          }
+        if (this.pendingAttachmentDownloads.has(attachment.id)) {
+          await this.pendingAttachmentDownloads.get(attachment.id);
+          return;
+        }
 
-          if (await this.hasAttachment(attachment.id)) {
-            return;
-          }
-
+        const downloadTask = (async () => {
           try {
+            if (attachment.size && attachment.size > maxFileSize) {
+              log.warn(`Attachment ${attachment.id} (${attachment.name || 'unnamed'}) exceeds max cache size (${attachment.size} > ${maxFileSize}), skipping.`);
+              return null;
+            }
+
+            try {
+              if (await this.hasAttachment(attachment.id)) {
+                return null;
+              }
+            } catch (existsErr) {
+              log.warn({ message: `Error checking existing attachment ${attachment.id} in Redis`, error: existsErr });
+            }
+
             const res = await fetch(attachment.url, { signal: AbortSignal.timeout(10000) });
             if (!res.ok) {
               log.warn(`Failed to fetch attachment ${attachment.id} from ${attachment.url}: HTTP ${res.status}`);
-              return;
+              return null;
             }
 
             const buffer = Buffer.from(await res.arrayBuffer());
             if (buffer.length > maxFileSize) {
               log.warn(`Attachment ${attachment.id} downloaded size (${buffer.length}) exceeds max limit (${maxFileSize}), skipping.`);
-              return;
+              return null;
             }
 
-            await this.cacheAttachment(attachment.id, buffer, ttl);
-            log.debug(`Cached attachment ${attachment.id} (${attachment.name || 'unnamed'}, ${buffer.length} bytes, TTL ${ttl}s)`);
-          } catch (fetchErr) {
-            log.warn({ message: `Error downloading attachment ${attachment.id} (${attachment.url})`, error: fetchErr });
+            try {
+              await this.cacheAttachment(attachment.id, buffer, ttl);
+              log.debug(`Cached attachment ${attachment.id} (${attachment.name || 'unnamed'}, ${buffer.length} bytes, TTL ${ttl}s)`);
+            } catch (cacheErr) {
+              log.error({ message: `Error storing attachment ${attachment.id} in Redis`, error: cacheErr });
+            }
+            return buffer;
+          } catch (err) {
+            log.warn({ message: `Error downloading attachment ${attachment.id} (${attachment.url})`, error: err });
+            return null;
           }
-        } catch (err) {
-          log.warn({ message: `Error processing attachment ${attachment?.id} for caching`, error: err });
+        })();
+
+        this.pendingAttachmentDownloads.set(attachment.id, downloadTask);
+        try {
+          await downloadTask;
+        } finally {
+          this.pendingAttachmentDownloads.delete(attachment.id);
         }
       });
 

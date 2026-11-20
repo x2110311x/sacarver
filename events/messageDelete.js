@@ -60,9 +60,14 @@ module.exports = {
       let content = "`Message not cached`";
       let hadAttachments = "Unknown";
       let attachments = [];
+      const messageAttachments = message.attachments
+        ? (typeof message.attachments.values === 'function' ? Array.from(message.attachments.values()) : (Array.isArray(message.attachments) ? message.attachments : []))
+        : [];
 
       if (cachedMessage) {
-        attachments = cachedMessage.attachments || [];
+        attachments = (cachedMessage.attachments && cachedMessage.attachments.length > 0)
+          ? cachedMessage.attachments
+          : messageAttachments;
         hadAttachments = attachments.length > 0 ? 'Yes' : 'No';
         if (cachedMessage.content && cachedMessage.content !== "") {
           content = cachedMessage.content;
@@ -72,12 +77,16 @@ module.exports = {
         } else {
           content = "`Blank`";
         }
-      } else if (message.content) {
-        content = message.content;
-        if (content.length > 1024) {
-          content = content.substring(0, 1021) + "...";
+      } else if (!message.partial || message.content || messageAttachments.length > 0) {
+        if (message.content && message.content !== "") {
+          content = message.content;
+          if (content.length > 1024) {
+            content = content.substring(0, 1021) + "...";
+          }
+        } else {
+          content = "`Blank`";
         }
-        attachments = message.attachments ? Array.from(message.attachments.values()) : [];
+        attachments = messageAttachments;
         hadAttachments = attachments.length > 0 ? 'Yes' : 'No';
       }
 
@@ -123,7 +132,11 @@ module.exports = {
             payload.files = files;
           }
           if (extraContent.trim().length > 0) {
-            payload.content = extraContent.trim();
+            let trimmedContent = extraContent.trim();
+            if (trimmedContent.length > 2000) {
+              trimmedContent = trimmedContent.substring(0, 1997) + '...';
+            }
+            payload.content = trimmedContent;
           }
           await deleteLogChannel.send(payload);
         }

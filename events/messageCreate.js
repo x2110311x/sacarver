@@ -18,7 +18,11 @@ module.exports = {
     }
 
     //client.log.debug(`Message create: ${message.id}`);
-    await client.cache.cacheMessage(message);
+    try {
+      await client.cache.cacheMessage(message);
+    } catch (cacheErr) {
+      client.log.error({ message: `Error caching message ${message.id}`, error: cacheErr });
+    }
 
     const staffRoleId = client.config.roles.staff || '323555864646647808';
     const isStaff = message.member ? message.member.roles.cache.has(staffRoleId) : false;

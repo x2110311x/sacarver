@@ -159,6 +159,136 @@ async function runTests() {
     global.fetch = originalFetch;
   }
 
+  // Test 7: Race condition - getAttachment awaits in-flight download
+  console.log('\nTest 7: getAttachment awaits in-flight attachment download');
+  let resolveSlowFetch;
+  const slowBytes = Uint8Array.from([1, 2, 3, 4, 5]);
+  global.fetch = () => new Promise((resolve) => {
+    resolveSlowFetch = () => resolve({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => slowBytes.buffer
+    });
+  });
+
+  try {
+    const downloadPromise = cache.downloadAndCacheAttachments([
+      { id: 'att_slow', name: 'slow.png', size: 5, url: 'https://cdn.discordapp.com/attachments/slow.png' }
+    ]);
+    // Give microtasks a tick so downloadTask registers in pendingAttachmentDownloads
+    await new Promise((r) => setImmediate(r));
+    const getPromise = cache.getAttachment('att_slow');
+    resolveSlowFetch();
+    const [raceBuf] = await Promise.all([getPromise, downloadPromise]);
+    assert(Buffer.isBuffer(raceBuf), 'getAttachment should return a Buffer from in-flight download');
+    assert.strictEqual(Buffer.compare(raceBuf, Buffer.from(slowBytes)), 0, 'Returned buffer should match downloaded bytes');
+    assert.strictEqual(cache.pendingAttachmentDownloads.size, 0, 'pendingAttachmentDownloads should clean up after completion');
+    console.log('✓ In-flight download race condition test passed.');
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  // Test 8: cacheMessage handles Redis write failures (e.g. MISCONF) gracefully
+  console.log('\nTest 8: cacheMessage handles Redis write errors gracefully');
+  const failingRedisClient = {
+    async set() {
+      throw new Error('MISCONF Redis is configured to save RDB snapshots');
+    },
+    async get() {
+      return null;
+    },
+    async exists() {
+      return 0;
+    }
+  };
+  const failingCache = new RedisCache();
+  failingCache.client = failingRedisClient;
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    arrayBuffer: async () => Uint8Array.from([9, 8, 7]).buffer
+  });
+
+  try {
+    await failingCache.cacheMessage({
+      id: 'msg_misconf',
+      author: { id: 'user_1' },
+      channelId: 'chan_1',
+      content: 'test',
+      createdTimestamp: Date.now(),
+      attachments: [{ id: 'att_misconf', name: 'img.png', size: 3, url: 'https://cdn.discordapp.com/attachments/img.png' }]
+    });
+    console.log('✓ cacheMessage gracefully survived Redis MISCONF errors.');
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  // Test 9: messageDelete attachment-only fallback & 2000-char content truncation
+  console.log('\nTest 9: messageDelete attachment-only cache-miss fallback and content truncation');
+  const Sacarver = require('../structures/bot');
+  const botClient = Sacarver.getInstance().client;
+  const sentPayloads = [];
+  const origCache = botClient.cache;
+  const origConfig = botClient.config;
+  const origLog = botClient.log;
+  const origChannelsFetch = botClient.channels.fetch.bind(botClient.channels);
+
+  botClient.cache = cache;
+  botClient.config = { channels: { deleteLog: 'del_chan' } };
+  botClient.log = { debug() {}, warn() {}, error() {}, info() {} };
+  botClient.channels.fetch = async () => ({
+    async send(payload) {
+      sentPayloads.push(payload);
+    }
+  });
+
+  try {
+    const messageDelete = require('../events/messageDelete');
+    // Case A: Attachment-only message not cached in Redis, but present in discord.js cache (!partial)
+    const cachedAttMap = new Map([
+      ['att_123', { id: 'att_123', name: 'photo.png', url: 'https://cdn.discordapp.com/attachments/photo.png' }]
+    ]);
+    await messageDelete.execute({
+      id: 'uncached_msg_att_only',
+      partial: false,
+      content: '',
+      author: { id: 'user_42', bot: false },
+      channelId: 'chan_42',
+      attachments: cachedAttMap
+    });
+    assert.strictEqual(sentPayloads.length, 1, 'Delete log should be sent');
+    const fieldsA = sentPayloads[0].embeds[0].data.fields;
+    const hadAttField = fieldsA.find((f) => f.name === 'Had Attachments');
+    const textField = fieldsA.find((f) => f.name === 'Message Text');
+    assert.strictEqual(hadAttField.value, 'Yes', 'Attachment-only fallback should detect Had Attachments = Yes');
+    assert.strictEqual(textField.value, '`Blank`', 'Attachment-only fallback should display `Blank` instead of `Message not cached`');
+    assert.strictEqual(sentPayloads[0].files.length, 1, 'Cached attachment file should still be attached');
+
+    // Case B: 10 long uncached attachment URLs must be truncated to <= 2000 chars
+    const longAttachments = Array.from({ length: 10 }, (_, idx) => ({
+      id: `missing_long_${idx}`,
+      name: `image_${idx}.png`,
+      url: `https://cdn.discordapp.com/attachments/123456789012345678/12345678901234567${idx}/very_long_filename_${idx}_${'a'.repeat(120)}.png?ex=6b00&is=6aff&hm=abcdef`
+    }));
+    await messageDelete.execute({
+      id: 'uncached_msg_long_urls',
+      partial: false,
+      content: '',
+      author: { id: 'user_42', bot: false },
+      channelId: 'chan_42',
+      attachments: longAttachments
+    });
+    assert.strictEqual(sentPayloads.length, 2, 'Second delete log should be sent');
+    assert(sentPayloads[1].content.length <= 2000, `Delete log content must be <= 2000 chars (got ${sentPayloads[1].content.length})`);
+    assert(sentPayloads[1].content.endsWith('...'), 'Truncated content should end with ellipsis');
+    console.log('✓ messageDelete fallback and truncation tests passed.');
+  } finally {
+    botClient.cache = origCache;
+    botClient.config = origConfig;
+    botClient.log = origLog;
+    botClient.channels.fetch = origChannelsFetch;
+  }
+
   console.log('\n--- All Attachment Cache Tests Passed Successfully! ---');
   if (tempConfigCreated && fs.existsSync(configPath)) {
     try {

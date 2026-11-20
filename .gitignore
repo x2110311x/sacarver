@@ -12,3 +12,4 @@ backups/
 *.sql
 *.tar.gz
 configbak.json
+configtmp.json
