@@ -236,7 +236,7 @@ module.exports = {
         } else if (i.customId === 'note_select_to_history') {
           const selectedNoteId = parseInt(i.values[0], 10);
           // Launch history viewer ephemerally
-          await startHistoryViewer(i, selectedNoteId, true);
+          await startHistoryViewer(i, selectedNoteId, false);
 
           // Restore the main view message components back to navigation buttons
           await response.edit({
