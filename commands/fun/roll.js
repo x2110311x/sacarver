@@ -21,7 +21,7 @@ module.exports = {
 
         await interaction.reply({ embeds: [preRoll] });
         let sides = interaction.options.getInteger('sides') ?? 6;
-        let result = Math.floor(Math.random() * sides);
+        let result = Math.ceil(Math.random() * sides);
 
         const postRoll = new EmbedBuilder()
             .setColor(0xd5b052)
@@ -29,7 +29,7 @@ module.exports = {
             .setDescription(`${result}`)
             .setFooter({ text: `© ${new Date().getFullYear()} x2110311x`, iconURL: `${interaction.client.icon}` });
 
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        await new Promise(resolve => setTimeout(resolve, 500));
         await interaction.editReply({ embeds: [postRoll] });
     }
 };
