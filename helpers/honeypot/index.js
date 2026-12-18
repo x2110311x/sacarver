@@ -11,27 +11,8 @@ async function processHoneypot(client, message, preloadedAttachment = null) {
   // React immediately before any other processing so chat knows it's being handled
   await reactToRecentMessages(client, message.author.id, message);
 
-  // Capture attachment buffer BEFORE message deletion so image survives
-  const attachedFiles = [];
-  if (preloadedAttachment && preloadedAttachment.buffer) {
-    const filename = preloadedAttachment.name || `honeypot_${message.id}.png`;
-    const file = new AttachmentBuilder(preloadedAttachment.buffer, { name: filename });
-    attachedFiles.push({ file, filename });
-  } else if (message.attachments && message.attachments.size > 0) {
-    for (const [, attachment] of message.attachments) {
-      try {
-        const response = await fetch(attachment.url);
-        if (response.ok) {
-          const buffer = Buffer.from(await response.arrayBuffer());
-          const filename = attachment.name || `honeypot_${message.id}.png`;
-          const file = new AttachmentBuilder(buffer, { name: filename });
-          attachedFiles.push({ file, filename });
-        }
-      } catch (fetchErr) {
-        client.log.warn({ message: "Failed to download honeypot attachment before deletion", error: fetchErr });
-      }
-    }
-  }
+  // Capture every attachment BEFORE the message is deleted so the images survive.
+  const attachedFiles = await collectAttachments(client, message, preloadedAttachment);
 
   var data = {
     "user": message.author.id,
@@ -63,14 +44,77 @@ async function processHoneypot(client, message, preloadedAttachment = null) {
   catch (err) {
     client.log.error({ message: "Failed to ban user for honeypot detection", error: err })
   }
-  await message.delete();
-  await staffLog(client, data);
+  try {
+    await message.delete();
+  } catch (err) {
+    // The ban's deleteMessageSeconds may already have removed it
+    client.log.warn({ message: "Failed to delete honeypot message (may already be deleted)", error: err });
+  }
+  try {
+    await staffLog(client, data);
+  } catch (err) {
+    client.log.error({ message: "Failed to send honeypot staff log", error: err });
+  }
   await addNote(client, data);
 
   if (data.banned) {
     const count = await incrementBannedCount(client);
     await updateHoneypotChannel(client, count);
   }
+}
+
+/**
+ * Resolve every attachment on the message to an in-memory buffer.
+ * Prefers the Redis copy made by cacheMessage (downloaded before any moderation
+ * action), then ImageGuard's preloaded buffer, then a direct CDN download.
+ */
+async function collectAttachments(client, message, preloadedAttachment = null) {
+  const attachedFiles = [];
+  const attachments = message.attachments ? Array.from(message.attachments.values()) : [];
+  let preloadedUsed = false;
+
+  for (const attachment of attachments) {
+    const filename = attachment.name || `honeypot_${attachment.id || message.id}.png`;
+    let buffer = null;
+
+    if (attachment.id && client.cache && typeof client.cache.getAttachment === 'function') {
+      try {
+        buffer = await client.cache.getAttachment(attachment.id);
+      } catch (cacheErr) {
+        client.log.warn({ message: `Failed to read cached honeypot attachment ${attachment.id}`, error: cacheErr });
+      }
+    }
+
+    if (!buffer && !preloadedUsed && preloadedAttachment && preloadedAttachment.buffer && attachments.length === 1) {
+      buffer = preloadedAttachment.buffer;
+      preloadedUsed = true;
+    }
+
+    if (!buffer && attachment.url) {
+      try {
+        const response = await fetch(attachment.url, { signal: AbortSignal.timeout(10000) });
+        if (response.ok) {
+          buffer = Buffer.from(await response.arrayBuffer());
+        } else {
+          client.log.warn(`Failed to download honeypot attachment ${attachment.id}: HTTP ${response.status}`);
+        }
+      } catch (fetchErr) {
+        client.log.warn({ message: "Failed to download honeypot attachment before deletion", error: fetchErr });
+      }
+    }
+
+    if (buffer) {
+      attachedFiles.push({ filename, buffer });
+    }
+  }
+
+  // Attachments missing from message (e.g. partial message) but ImageGuard captured one
+  if (attachedFiles.length === 0 && preloadedAttachment && preloadedAttachment.buffer) {
+    const filename = preloadedAttachment.name || `honeypot_${message.id}.png`;
+    attachedFiles.push({ filename, buffer: preloadedAttachment.buffer });
+  }
+
+  return attachedFiles;
 }
 
 async function getBannedCount(client) {
@@ -141,7 +185,7 @@ async function staffLog(client, data) {
     .setDescription(`${data.DMd ? "User was DM'd ban appeal" : "User was unable to be DM'd."}\n User ${data.banned ? "was" : "was unable to be"} automatically banned for honeypot detection.`)
     .addFields(
       { name: 'User', value: `<@${data.user}> - ${data.user}` },
-      { name: 'Message Text', value: `${(data.message == "") ? "No text content" : data.message}` },
+      { name: 'Message Text', value: truncate(data.message || "No text content", 1024) },
       { name: 'Date banned', value: `<t:${data.dateAdded}:F>` }
     )
     .setFooter({ text: `© ${new Date().getFullYear()} x2110311x`, iconURL: client.icon || undefined });
@@ -149,16 +193,27 @@ async function staffLog(client, data) {
   const banLog = await client.channels.fetch(client.config.channels.banLog);
   const scamLog = await client.channels.fetch(client.config.channels.scamLog);
 
-  const payload = { embeds: [banLogEmbed] };
-  if (data.attachments && data.attachments.length > 0) {
-    payload.files = data.attachments.map(a => a.file);
+  const hasFiles = data.attachments && data.attachments.length > 0;
+  if (hasFiles) {
     banLogEmbed.setImage(`attachment://${data.attachments[0].filename}`);
   }
+  // Build fresh AttachmentBuilders per send so each channel gets its own upload
+  const buildPayload = () => {
+    const payload = { embeds: [banLogEmbed] };
+    if (hasFiles) {
+      payload.files = data.attachments.map(a => new AttachmentBuilder(a.buffer, { name: a.filename }));
+    }
+    return payload;
+  };
 
   if (data.banned) {
-    await banLog.send(payload);
+    await banLog.send(buildPayload());
   }
-  await scamLog.send(payload);
+  await scamLog.send(buildPayload());
+}
+
+function truncate(text, max) {
+  return text.length > max ? text.slice(0, max - 3) + "..." : text;
 }
 
 async function addNote(client, data) {
