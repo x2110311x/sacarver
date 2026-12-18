@@ -234,7 +234,10 @@ async function runTests() {
   const origChannelsFetch = botClient.channels.fetch.bind(botClient.channels);
 
   botClient.cache = cache;
-  botClient.config = { channels: { deleteLog: 'del_chan' } };
+  botClient.config = {
+    channels: { deleteLog: 'del_chan' },
+    uncachedDeleteThrottle: { threshold: 2, windowMs: 30000, quietMs: 100, maxBurstMs: 60000 }
+  };
   botClient.log = { debug() {}, warn() {}, error() {}, info() {} };
   botClient.channels.fetch = async () => ({
     async send(payload) {
@@ -282,6 +285,39 @@ async function runTests() {
     assert(sentPayloads[1].content.length <= 2000, `Delete log content must be <= 2000 chars (got ${sentPayloads[1].content.length})`);
     assert(sentPayloads[1].content.endsWith('...'), 'Truncated content should end with ellipsis');
     console.log('✓ messageDelete fallback and truncation tests passed.');
+
+    // Case C: during an uncached-delete burst, cached messages must still log in full
+    console.log('\nTest 10: cached deletes still log normally during an uncached-delete burst');
+    sentPayloads.length = 0;
+    const uncachedDelete = (i) => messageDelete.execute({
+      id: `purged_${i}`, partial: true, content: null, channelId: 'chan_purge'
+    });
+    for (let i = 0; i < 6; i++) await uncachedDelete(i);
+    assert.strictEqual(sentPayloads.length, 2, 'Only the first `threshold` uncached deletes should log individually');
+
+    // Redis-cached message deleted mid-burst
+    await mockRedisClient.set('redis_cached_msg', JSON.stringify({
+      id: 'redis_cached_msg', content: 'hello from redis', author: 'user_7', channel: 'chan_purge', attachments: []
+    }));
+    await messageDelete.execute({ id: 'redis_cached_msg', partial: true, content: null, channelId: 'chan_purge' });
+    // discord.js-cached (non-partial) message deleted mid-burst
+    await messageDelete.execute({
+      id: 'djs_cached_msg', partial: false, content: 'hello from discord.js',
+      author: { id: 'user_8', bot: false }, channelId: 'chan_purge', attachments: new Map()
+    });
+    await uncachedDelete(99);
+
+    const textOf = (p) => p.embeds[0].data.fields.find((f) => f.name === 'Message Text').value;
+    assert.strictEqual(sentPayloads.length, 4, 'Both cached deletes should log, uncached ones stay suppressed');
+    assert.strictEqual(textOf(sentPayloads[2]), 'hello from redis', 'Redis-cached delete should log its content');
+    assert.strictEqual(textOf(sentPayloads[3]), 'hello from discord.js', 'discord.js-cached delete should log its content');
+
+    await new Promise((r) => setTimeout(r, 250));
+    assert.strictEqual(sentPayloads.length, 5, 'One summary should be sent after the burst goes quiet');
+    const summary = sentPayloads[4].embeds[0].data;
+    assert.strictEqual(summary.title, 'Multiple Uncached Messages Deleted');
+    assert(summary.description.includes('**5**'), 'Summary should count only the 5 suppressed uncached deletes');
+    console.log('✓ Cached deletes logged normally during burst; uncached ones summarized.');
   } finally {
     botClient.cache = origCache;
     botClient.config = origConfig;
